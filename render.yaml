@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: mosaedi-downloader
+    runtime: docker
+    plan: free
+    region: frankfurt
+    healthCheckPath: /healthz
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: ALLOWED_TELEGRAM_USER_IDS
+        sync: false
+      - key: WEBHOOK_PATH_SECRET
+        sync: false
+      - key: UPLOAD_POST_PROFILE
+        value: default
