@@ -1,4 +1,4 @@
-"""Private Telegram media downloader, receiving Upload-Post DM webhooks."""
+"""Telegram media downloader with isolated private chats and optional public access."""
 import contextlib
 import hashlib
 import hmac
@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 LOG = logging.getLogger("mosaedi")
+APP_VERSION = "1.2"
 URL_RE = re.compile(r"https://[^\s<>]+", re.I)
 HELP = ("أرسل رابط فيديو من تيك توك أو يوتيوب أو إنستغرام أو تويتر (X).\n"
         "رابط واحد لكل رسالة. الملفات حتى 45 ميجابايت، والفيديو حتى 10 دقائق.\n"
@@ -82,6 +83,9 @@ class Config:
         self.signing_secret = env.get("UPLOAD_POST_WEBHOOK_SECRET", "")
         self.profile = env.get("UPLOAD_POST_PROFILE", "default")
         self.owners = {int(x.strip()) for x in env.get("ALLOWED_TELEGRAM_USER_IDS", "").split(",") if x.strip()}
+        self.public_access = env.get("PUBLIC_ACCESS", "false").lower() in {"true", "1", "yes"}
+        self.public_downloads_per_hour = int(env.get("PUBLIC_DOWNLOADS_PER_HOUR", "3"))
+        self.ad_smartlink = env.get("AD_SMARTLINK", "").strip()
         self.data_dir = Path(env.get("DATA_DIR", "data")).resolve()
         self.ytdlp = env.get("YTDLP_BIN", "yt-dlp")
         self.max_bytes = 45 * 1024 * 1024
@@ -94,6 +98,12 @@ class Config:
             raise ValueError("Set WEBHOOK_PATH_SECRET to a random secret of at least 32 characters")
         if not self.owners or any(x <= 0 for x in self.owners):
             raise ValueError("Set ALLOWED_TELEGRAM_USER_IDS to the bot owner's numeric Telegram ID")
+        if not 1 <= self.public_downloads_per_hour <= 20:
+            raise ValueError("PUBLIC_DOWNLOADS_PER_HOUR must be between 1 and 20")
+        if self.ad_smartlink:
+            ad = urlsplit(self.ad_smartlink)
+            if len(self.ad_smartlink) > 2048 or ad.scheme != "https" or not ad.hostname or ad.username or ad.password:
+                raise ValueError("AD_SMARTLINK must be an HTTPS advertising URL without embedded credentials")
         self.bot_id = self.token.split(":", 1)[0]
 
 
@@ -131,6 +141,14 @@ class Telegram:
 
     def text(self, chat_id, text):
         return self.call("sendMessage", {"chat_id": chat_id, "text": text, "link_preview_options": {"is_disabled": True}})
+
+    def advertisement(self, chat_id, url):
+        return self.call("sendMessage", {
+            "chat_id": chat_id,
+            "text": "إعلان لدعم البوت. سيبدأ إرسال الفيديو بعد 5 ثوانٍ.",
+            "link_preview_options": {"is_disabled": True},
+            "reply_markup": {"inline_keyboard": [[{"text": "عرض الإعلان", "url": url}]]},
+        })
 
     def file(self, chat_id, path, source):
         video = path.suffix.lower() == ".mp4"
@@ -230,17 +248,30 @@ class Store:
     def connect(self):
         return sqlite3.connect(str(self.path), timeout=10)
 
-    def insert(self, key, chat_id, kind, content, maximum):
+    def insert(self, key, chat_id, kind, content, maximum, user_limit=0):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             existing = db.execute("SELECT state FROM jobs WHERE id=?", (key,)).fetchone()
             if existing:
                 return existing[0]
+            now = time.time()
+            if user_limit and kind == "download":
+                active = db.execute("SELECT COUNT(*) FROM jobs WHERE chat_id=? AND kind='download' AND state IN ('queued','running')", (chat_id,)).fetchone()[0]
+                recent = db.execute("SELECT COUNT(*) FROM jobs WHERE chat_id=? AND kind='download' AND created>?", (chat_id, now - 3600)).fetchone()[0]
+                if active:
+                    kind, content = "text", "لديك تنزيل قيد التنفيذ. انتظر وصوله ثم أرسل الرابط التالي."
+                elif recent >= user_limit:
+                    kind, content = "text", "وصلت إلى حد {} طلبات تنزيل خلال ساعة. جرّب لاحقًا.".format(user_limit)
+            if user_limit and kind == "text":
+                notices = db.execute("SELECT COUNT(*) FROM jobs WHERE chat_id=? AND kind='text' AND created>?", (chat_id, now - 60)).fetchone()[0]
+                if notices >= 3:
+                    db.execute("INSERT INTO jobs(id,chat_id,kind,content,state,created) VALUES (?,?,?,?,?,?)", (key, chat_id, "ignored", "", "ignored", now))
+                    return "ignored"
             count = db.execute("SELECT COUNT(*) FROM jobs WHERE state IN ('queued','running')").fetchone()[0]
             if count >= maximum:
                 return "full"
-            db.execute("INSERT INTO jobs(id,chat_id,kind,content,created) VALUES (?,?,?,?,?)", (key, chat_id, kind, content, time.time()))
-            db.execute("DELETE FROM jobs WHERE state IN ('done','uncertain') AND created<?", (time.time() - 7 * 86400,))
+            db.execute("INSERT INTO jobs(id,chat_id,kind,content,created) VALUES (?,?,?,?,?)", (key, chat_id, kind, content, now))
+            db.execute("DELETE FROM jobs WHERE state IN ('done','uncertain','ignored') AND created<?", (now - 7 * 86400,))
             return "queued"
 
     def claim(self):
@@ -262,10 +293,11 @@ class Store:
 
 
 class Service:
-    def __init__(self, config, telegram=None, downloader=download, start_worker=True):
+    def __init__(self, config, telegram=None, downloader=download, start_worker=True, delay=time.sleep):
         self.config = config
         self.telegram = telegram or Telegram(config.token)
         self.downloader = downloader
+        self.delay = delay
         self.store = Store(config.data_dir)
         self.stop = threading.Event()
         self.wake = threading.Event()
@@ -288,7 +320,9 @@ class Service:
             chat_id = int(sender.get("id", ""))
         except (ValueError, TypeError):
             return 400
-        if chat_id not in config.owners:
+        if chat_id <= 0:
+            return 400
+        if not config.public_access and chat_id not in config.owners:
             return 200
         message_id = str(message.get("id", ""))
         if not re.fullmatch(r"\d+", message_id):
@@ -299,6 +333,8 @@ class Service:
         kind = "text"
         if text.split(" ", 1)[0].split("@", 1)[0] in {"/start", "/help"}:
             content = HELP
+            if config.public_access:
+                content += "\nالحد لكل مستخدم: {} طلبات تنزيل خلال ساعة، وتنزيل واحد قيد التنفيذ. تصل ملفاتك هنا في الخاص.".format(config.public_downloads_per_hour)
         else:
             try:
                 content = normalise_url(text)
@@ -306,10 +342,15 @@ class Service:
             except DownloadError as error:
                 content = str(error)
         key = "{}:{}:{}".format(config.bot_id, chat_id, message_id)
-        state = self.store.insert(key, chat_id, kind, content, config.max_queue)
+        state = self.store.insert(key, chat_id, kind, content, config.max_queue,
+                                  user_limit=config.public_downloads_per_hour if config.public_access else 0)
         if state == "full":
             return 429
         self.wake.set()
+        if config.public_access or state == "ignored":
+            # Acknowledge queued public requests promptly. Slow downloads must not
+            # accumulate provider failures and pause all users' webhook deliveries.
+            return 200
         end = time.monotonic() + wait
         while state not in {"done", "uncertain"} and time.monotonic() < end:
             time.sleep(0.05)
@@ -336,6 +377,9 @@ class Service:
                         path = self.downloader(self.config, content, Path(directory))
                         if not 0 < path.stat().st_size <= self.config.max_bytes:
                             raise DownloadError("حجم الفيديو يتجاوز 45 ميجابايت. جرّب مقطعًا أصغر.")
+                        if self.config.ad_smartlink:
+                            self.telegram.advertisement(chat_id, self.config.ad_smartlink)
+                            self.delay(5)
                         self.telegram.file(chat_id, path, content)
             except DownloadError as error:
                 try:
@@ -379,9 +423,9 @@ def make_server(service, host="0.0.0.0", port=10000):
         def do_GET(self):
             if self.path == "/healthz":
                 ready = bool(shutil.which(service.config.ytdlp))
-                self.respond(200 if ready else 503, {"ok": ready, "service": "mosaedi-downloader"})
+                self.respond(200 if ready else 503, {"ok": ready, "service": "mosaedi-downloader", "version": APP_VERSION, "access": "public" if service.config.public_access else "owner"})
             elif self.path == "/":
-                self.respond(200, {"service": "mosaedi-downloader", "platforms": ["YouTube", "TikTok", "Instagram", "X"], "usage": "Send a video link to your Telegram bot"})
+                self.respond(200, {"service": "mosaedi-downloader", "platforms": ["YouTube", "TikTok", "Instagram", "X"], "usage": "Send a video link to your Telegram bot", "access": "public" if service.config.public_access else "owner"})
             else:
                 self.respond(404, {"ok": False})
 
@@ -433,7 +477,7 @@ def main():
         threading.Thread(target=server.shutdown, daemon=True).start()
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    LOG.info("Downloader ready; only the configured Telegram owner can request downloads")
+    LOG.info("Downloader ready; access=%s; no user directory is exposed", "public" if config.public_access else "owner")
     try:
         server.serve_forever()
     finally:

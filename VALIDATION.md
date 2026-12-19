@@ -1,8 +1,9 @@
-# التحقق من البرنامج
+# Release 1.2 validation
 
-- نجحت 11 حالة اختبار محلية باستخدام Python 3.9.6.
-- شملت الاختبارات استقبال webhook عبر HTTP فعلي، تقييد المرسل، تكرار الطلب، الطلبات المعلقة، حد الحجم، حذف الملفات المؤقتة، توقيع Upload-Post، وروابط المنصات الأربع.
-- اعتمد اختبار نقل الملف على عميل Telegram ومحرك تنزيل بديلين داخل الاختبار؛ لم تُنزّل فيديوهات حقيقية ولم تُختبر المنصات الأربع ميدانيًا بعد.
-- تحليل ملفات Python نجح. الحزمة لا تتضمن رمز البوت أو أسرار التشغيل.
-- صورة Docker معدة لـPython 3.12 وNode 24 وffmpeg مع yt-dlp 2026.12.12. لا يتوفر Docker على الجهاز المحلي، لذا لم تُبن الصورة هنا.
-- لم تُنشر الخدمة بعد. يلزم رفع المستودع، إعداد أسرار Render، ضبط webhook لملف default، ثم اختبار /start ورابط عام فعلي.
+- 19 local tests passed on Python 3.9.6.
+- Coverage includes HTTP webhooks, supported URL validation, owner-only mode, public non-owner access, isolated delivery to different users, duplicate requests, per-user hourly limits, one pending download per user, text flood limits, temporary-file cleanup, and private status endpoints.
+- The advertising test uses a local mock URL and confirms this order: advertise to the requesting user, wait five seconds, then deliver that user's file. No real advertising impressions or clicks were generated.
+- Ads remain disabled until the publisher sets AD_SMARTLINK. The app does not open ad links automatically.
+- The previous release was deployed on Render Free and passed live Telegram /start and TikTok download/delivery checks.
+- YouTube, Instagram and X URL formats are tested locally; those services have not yet been checked with live links.
+- Runtime credentials and user directories are not exposed in the source repository or public endpoints.

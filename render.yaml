@@ -14,3 +14,7 @@ services:
         sync: false
       - key: UPLOAD_POST_PROFILE
         value: default
+      - key: PUBLIC_ACCESS
+        value: "true"
+      - key: PUBLIC_DOWNLOADS_PER_HOUR
+        value: "3"

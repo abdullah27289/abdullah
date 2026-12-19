@@ -31,6 +31,7 @@ class FakeTelegram:
     def __init__(self):
         self.messages = []
         self.files = []
+        self.advertisements = []
         self.fail_upload = False
 
     def text(self, chat_id, text):
@@ -40,6 +41,9 @@ class FakeTelegram:
         self.files.append((chat_id, path.read_bytes(), source))
         if self.fail_upload:
             raise TelegramError("ambiguous upload")
+
+    def advertisement(self, chat_id, url):
+        self.advertisements.append((chat_id, url))
 
 
 def fake_download(config, source, folder):
@@ -204,6 +208,122 @@ class HTTPTests(unittest.TestCase):
                 server.server_close()
                 service.close()
                 thread.join(timeout=2)
+
+
+class PublicAccessTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.config = make_config(Path(self.tmp.name))
+        self.config.public_access = True
+        self.telegram = FakeTelegram()
+        self.service = Service(self.config, self.telegram, fake_download)
+
+    def tearDown(self):
+        self.service.close()
+        self.tmp.cleanup()
+
+    def completed(self, chat_id, message_id, timeout=3):
+        deadline = time.monotonic() + timeout
+        key = "123456:{}:{}".format(chat_id, message_id)
+        while time.monotonic() < deadline:
+            if self.service.store.state(key) in {"done", "uncertain", "ignored"}:
+                return
+            time.sleep(0.02)
+        self.fail("The test job did not finish")
+
+    def test_other_users_receive_only_their_own_files(self):
+        first = "https://youtu.be/abcdefghijk"
+        second = "https://youtu.be/lmnopqrstuv"
+        self.assertEqual(self.service.accept(event(sender="43", text=first)), 200)
+        self.assertEqual(self.service.accept(event(sender="44", text=second)), 200)
+        self.completed(43, 1)
+        self.completed(44, 1)
+        sent = {chat_id: source for chat_id, _, source in self.telegram.files}
+        self.assertEqual(sent, {43: first, 44: second})
+        self.assertEqual(self.telegram.messages, [])
+        self.assertEqual(list((self.config.data_dir / "temporary").iterdir()), [])
+
+    def test_public_redelivery_is_acknowledged_without_duplicate_upload(self):
+        payload = event(sender="43")
+        self.assertEqual(self.service.accept(payload), 200)
+        self.assertEqual(self.service.accept(payload), 200)
+        self.completed(43, 1)
+        self.assertEqual(len(self.telegram.files), 1)
+
+    def test_only_one_pending_download_per_person(self):
+        self.service.close()
+        self.service = Service(self.config, self.telegram, fake_download, start_worker=False)
+        self.assertEqual(self.service.accept(event(sender="43", message_id="1")), 200)
+        self.assertEqual(self.service.accept(event(sender="43", message_id="2")), 200)
+        download_job = self.service.store.claim()
+        self.assertEqual(download_job[2], "download")
+        self.service.store.finish(download_job[0])
+        notice_job = self.service.store.claim()
+        self.assertEqual(notice_job[2], "text")
+        self.assertIn("قيد التنفيذ", notice_job[3])
+
+    def test_hourly_limit_applies_separately_to_each_user(self):
+        self.config.public_downloads_per_hour = 2
+        for message_id in ["1", "2", "3"]:
+            self.assertEqual(self.service.accept(event(sender="43", message_id=message_id)), 200)
+            self.completed(43, message_id)
+        self.assertEqual(len(self.telegram.files), 2)
+        self.assertIn("حد 2", self.telegram.messages[-1][1])
+        self.service.accept(event(sender="44", message_id="1"))
+        self.completed(44, 1)
+        self.assertEqual(self.telegram.files[-1][0], 44)
+
+    def test_help_spam_is_bounded(self):
+        self.service.close()
+        self.service = Service(self.config, self.telegram, fake_download, start_worker=False)
+        for message_id in ["1", "2", "3", "4"]:
+            self.assertEqual(self.service.accept(event(sender="43", message_id=message_id, text="/help")), 200)
+        self.assertEqual(self.service.store.state("123456:43:4"), "ignored")
+
+    def test_five_second_ad_is_before_the_file_and_stays_in_its_chat(self):
+        self.service.close()
+        self.config.ad_smartlink = "https://example.org/sponsored-offer"
+        order = []
+        telegram = self.telegram
+        original_file = telegram.file
+        def advertisement(chat_id, url):
+            order.append(("advertisement", chat_id, url))
+        def deliver(chat_id, path, source):
+            order.append(("file", chat_id))
+            original_file(chat_id, path, source)
+        telegram.advertisement = advertisement
+        telegram.file = deliver
+        self.service = Service(self.config, telegram, fake_download, delay=lambda seconds: order.append(("delay", seconds)))
+        self.service.accept(event(sender="43"))
+        self.completed(43, 1)
+        self.assertEqual(order, [("advertisement", 43, self.config.ad_smartlink), ("delay", 5), ("file", 43)])
+        self.assertEqual(telegram.files[0][0], 43)
+
+    def test_no_ad_or_delay_without_publisher_link(self):
+        waits = []
+        self.service.delay = lambda seconds: waits.append(seconds)
+        self.service.accept(event(sender="43"))
+        self.completed(43, 1)
+        self.assertEqual(self.telegram.advertisements, [])
+        self.assertEqual(waits, [])
+
+    def test_http_status_exposes_no_user_directory(self):
+        server = make_server(self.service, host="127.0.0.1", port=0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = "http://127.0.0.1:" + str(server.server_port)
+        try:
+            with urlopen(base + "/") as response:
+                body = json.load(response)
+                self.assertEqual(body["access"], "public")
+                self.assertTrue(set(body).isdisjoint({"users", "members", "owners", "names", "chat_ids"}))
+            with self.assertRaises(HTTPError) as error:
+                urlopen(base + "/users")
+            self.assertEqual(error.exception.code, 404)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
 
 if __name__ == "__main__":
